@@ -57,10 +57,12 @@ class ManualStepper:
         stepper_enable.set_motors_enable(stepper_names, enable)
     def do_set_position(self, setpos):
         toolhead = self.printer.lookup_object('toolhead')
+        toolhead.invalidate_pqr_position()
         toolhead.flush_step_generation()
         self.commanded_pos = setpos
         self.rail.set_position([self.commanded_pos, 0., 0.])
     def _submit_move(self, movetime, movepos, speed, accel):
+        self.printer.lookup_object('toolhead').invalidate_pqr_position()
         cp = self.commanded_pos
         dist = movepos - cp
         axis_r, accel_t, cruise_t, cruise_v = force_move.calc_move_time(
@@ -152,7 +154,8 @@ class ManualStepper:
             self.axis_gcode_id = None
             return
         if (len(gcode_axis) != 1 or not gcode_axis.isupper()
-            or gcode_axis in "XYZEFN"):
+            or gcode_axis in "XYZEFN"
+            or (gcode_move.pqr_motion_planning and gcode_axis in "PQR")):
             if not gcode_axis:
                 # Request to unregister already unregistered axis
                 return

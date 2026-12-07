@@ -74,6 +74,7 @@ class ForceMove:
         stepper_enable.set_motors_enable([stepper_name], False)
     def manual_move(self, stepper, dist, speed, accel=0.):
         toolhead = self.printer.lookup_object('toolhead')
+        toolhead.invalidate_pqr_position()
         toolhead.flush_step_generation()
         prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)
         prev_trapq = stepper.set_trapq(self.trapq)

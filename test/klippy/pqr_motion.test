@@ -1,0 +1,31 @@
+# Exercise the real lookahead, XYZAC/extruder queues and C step generation.
+CONFIG pqr_motion.cfg
+DICTIONARY atmega2560.dict
+
+G28
+MANUAL_STEPPER STEPPER=rotary_a GCODE_AXIS=A LIMIT_VELOCITY=30 LIMIT_ACCEL=300
+MANUAL_STEPPER STEPPER=rotary_c GCODE_AXIS=C LIMIT_VELOCITY=20 LIMIT_ACCEL=200
+G1 X10 Y10 Z1
+G92 P0 Q0 R0
+SET_PRESSURE_ADVANCE ADVANCE=0.02
+# Physical displacement ratios greater than one and less than one.
+G1 X30 Y15 A10 C20 E0.1 P10 Q0 R0 F1200
+G1 X50 Y20 A20 C30 E0.2 P20 Q0 R0
+# Angled nozzle path, then rotary-only nozzle translation with extrusion.
+G1 X60 Y25 A30 C35 E0.3 P20 Q10 R0
+G1 A40 C40 E0.4 P20 Q20 R0
+G1 A45 C45 Z2 E0.5 P20 Q30 R0
+# Reverse physical motion while continuing along a straight nozzle path.
+G1 A30 C30 X50 E0.6 P20 Q40 R0
+M400
+# Standard retraction preserves virtual correspondence.
+G1 E0.5
+G91
+G1 X1 A1 P20 Q50 R0
+G90
+# Standard physical motion invalidates PQR; reinitialise afterwards.
+G1 X40
+G92 P0 Q0 R0
+G1 X50 E0.6 P10 Q0 R0
+M400
+GET_POSITION

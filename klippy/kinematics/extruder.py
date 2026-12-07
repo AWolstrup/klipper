@@ -212,7 +212,8 @@ class PrinterExtruder:
                 "See the 'min_extrude_temp' config option for details")
         axis_r = move.axes_r[ea_index]
         axis_d = move.axes_d[ea_index]
-        if (not move.axes_d[0] and not move.axes_d[1]) or axis_r < 0.:
+        if (move.planning_r is None and not move.axes_d[0]
+            and not move.axes_d[1]) or axis_r < 0.:
             # Extrude only move (or retraction move) - limit accel and velocity
             if abs(axis_d) > self.max_e_dist:
                 raise self.printer.command_error(
@@ -244,7 +245,8 @@ class PrinterExtruder:
         start_v = move.start_v * axis_r
         cruise_v = move.cruise_v * axis_r
         can_pressure_advance = False
-        if axis_r > 0. and (move.axes_d[0] or move.axes_d[1]):
+        if axis_r > 0. and (move.planning_r is not None
+                           or move.axes_d[0] or move.axes_d[1]):
             can_pressure_advance = True
         # Queue movement (x is extruder movement, y is pressure advance flag)
         self.trapq_append(self.trapq, print_time,

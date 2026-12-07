@@ -12,18 +12,25 @@ import mcu, chelper, kinematics.extruder
 
 # Class to track each move request
 class Move:
-    def __init__(self, toolhead, start_pos, end_pos, speed):
+    def __init__(self, toolhead, start_pos, end_pos, speed, pqr_d=None):
         self.toolhead = toolhead
         self.start_pos = tuple(start_pos)
         self.end_pos = tuple(end_pos)
         self.accel = toolhead.max_accel
         self.junction_deviation = toolhead.junction_deviation
+        self.square_corner_velocity = toolhead.square_corner_velocity
         self.timing_callbacks = []
         velocity = min(speed, toolhead.max_velocity)
         self.is_kinematic_move = True
         self.axes_d = axes_d = [ep - sp for sp, ep in zip(start_pos, end_pos)]
         self.move_d = move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
-        if move_d < .000000001:
+        self.planning_r = None
+        if pqr_d is not None:
+            self.move_d = move_d = math.sqrt(sum(d*d for d in pqr_d))
+            if not .000000001 <= move_d < float('inf'):
+                raise self.move_error("Invalid PQR distance")
+            self.planning_r = [d / move_d for d in pqr_d]
+        if pqr_d is None and move_d < .000000001:
             # Extrude only move
             self.end_pos = ((start_pos[0], start_pos[1], start_pos[2])
                             + self.end_pos[3:])
@@ -38,6 +45,9 @@ class Move:
         else:
             inv_move_d = 1. / move_d
         self.axes_r = [d * inv_move_d for d in axes_d]
+        if pqr_d is not None and not all(abs(r) < float('inf')
+                                         for r in self.axes_r):
+            raise self.move_error("Invalid physical displacement ratio")
         self.min_move_t = move_d / velocity
         # Junction speeds are tracked in velocity squared.  The
         # delta_v2 is the maximum amount of this squared-velocity that
@@ -49,7 +59,19 @@ class Move:
         # Setup for minimum_cruise_ratio checks
         self.max_mcr_start_v2 = 0.
         self.mcr_delta_v2 = 2.0 * move_d * toolhead.mcr_pseudo_accel
+        if pqr_d is not None:
+            # Bound physical XYZ speed and acceleration in nozzle-space units.
+            xyz_r = math.sqrt(sum(r*r for r in self.axes_r[:3]))
+            if not xyz_r < float('inf'):
+                raise self.move_error("Invalid physical displacement ratio")
+            if xyz_r:
+                self.limit_speed(toolhead.max_velocity / xyz_r,
+                                 toolhead.max_accel / xyz_r)
     def limit_speed(self, speed, accel):
+        if self.planning_r is not None:
+            speed = min(speed, math.sqrt(self.max_cruise_v2))
+            if not speed > 0. or not accel > 0.:
+                raise self.move_error("Invalid PQR motion limits")
         speed2 = speed**2
         if speed2 < self.max_cruise_v2:
             self.max_cruise_v2 = speed2
@@ -66,6 +88,8 @@ class Move:
     def calc_junction(self, prev_move):
         if not self.is_kinematic_move or not prev_move.is_kinematic_move:
             return
+        if (self.planning_r is None) != (prev_move.planning_r is None):
+            return
         # Allow extra axes to calculate maximum junction
         ea_v2 = [ea.calc_junction(prev_move, self, e_index+3)
                  for e_index, ea in enumerate(self.toolhead.extra_axes)]
@@ -74,8 +98,17 @@ class Move:
                             prev_move.max_start_v2 + prev_move.delta_v2]
                            + ea_v2)
         # Find max velocity using "approximated centripetal velocity"
-        axes_r = self.axes_r
-        prev_axes_r = prev_move.axes_r
+        axes_r = self.planning_r or self.axes_r
+        prev_axes_r = prev_move.planning_r or prev_move.axes_r
+        if self.planning_r is not None:
+            # Even a straight nozzle path can change physical motor velocity.
+            diff_r = math.sqrt(sum((r - pr)*(r - pr) for r, pr in
+                                  zip(self.axes_r[:3], prev_move.axes_r[:3])))
+            if diff_r:
+                corner_v = min(self.square_corner_velocity,
+                               prev_move.square_corner_velocity)
+                max_start_v2 = min(max_start_v2,
+                                   (corner_v / diff_r)**2)
         junction_cos_theta = -(axes_r[0] * prev_axes_r[0]
                                + axes_r[1] * prev_axes_r[1]
                                + axes_r[2] * prev_axes_r[2])
@@ -205,6 +238,13 @@ class ToolHead:
         self.lookahead = LookAheadQueue()
         self.lookahead.set_flush_time(BUFFER_TIME_HIGH)
         self.commanded_pos = [0., 0., 0., 0.]
+        self.pqr_motion_planning = config.getboolean(
+            'pqr_motion_planning', False)
+        self.pqr_position = None
+        if self.pqr_motion_planning and (config.get('kinematics') != 'cartesian'
+                                        or config.has_section('dual_carriage')):
+            raise config.error("PQR planning requires Cartesian XYZ kinematics"
+                               " without dual_carriage")
         # Velocity and acceleration control
         self.max_velocity = config.getfloat('max_velocity', above=0.)
         self.max_accel = config.getfloat('max_accel', above=0.)
@@ -254,6 +294,10 @@ class ToolHead:
         # Register handlers
         self.printer.register_event_handler("klippy:shutdown",
                                             self._handle_shutdown)
+        for event in ("homing:homing_move_begin", "homing:home_axes",
+                      "stepper_enable:motor_off"):
+            self.printer.register_event_handler(event,
+                                                self.invalidate_pqr_position)
     # Print time tracking
     def _advance_move_time(self, next_print_time):
         self.print_time = max(self.print_time, next_print_time)
@@ -380,7 +424,10 @@ class ToolHead:
     # Movement commands
     def get_position(self):
         return list(self.commanded_pos)
+    def invalidate_pqr_position(self, *args):
+        self.pqr_position = None
     def set_position(self, newpos, homing_axes=""):
+        self.invalidate_pqr_position()
         self.flush_step_generation()
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.trapq_set_position(self.trapq, self.print_time,
@@ -392,8 +439,29 @@ class ToolHead:
         last_move = self.lookahead.get_last()
         if last_move is not None:
             last_move.limit_next_junction_speed(speed)
-    def move(self, newpos, speed):
-        move = Move(self, self.commanded_pos, newpos, speed)
+    def move(self, newpos, speed, pqr_pos=None):
+        pqr_d = None
+        physical_motion = any(np != cp for i, (np, cp) in
+                              enumerate(zip(newpos, self.commanded_pos))
+                              if i != 3)
+        if pqr_pos is not None:
+            if not self.pqr_motion_planning or self.pqr_position is None:
+                raise self.printer.command_error(
+                    "Initialise PQR with G92 first")
+            gcode_move = self.printer.lookup_object('gcode_move')
+            if gcode_move.move_transform is not None:
+                raise self.printer.command_error(
+                    "PQR moves do not support movement transforms")
+            if (len(pqr_pos) != 3 or not all(abs(v) < float('inf') for v in
+                        list(pqr_pos) + list(newpos) + [speed]) or speed <= 0.):
+                raise self.printer.command_error("Invalid PQR move")
+            pqr_d = [p - sp for p, sp in zip(pqr_pos, self.pqr_position)]
+            if any(pqr_d) != physical_motion:
+                raise self.printer.command_error(
+                    "PQR displacement requires physical motion and vice versa")
+            if not any(pqr_d):
+                pqr_d = None
+        move = Move(self, self.commanded_pos, newpos, speed, pqr_d)
         if not move.move_d:
             return
         if move.is_kinematic_move:
@@ -401,7 +469,15 @@ class ToolHead:
         for e_index, ea in enumerate(self.extra_axes):
             if move.axes_d[e_index + 3]:
                 ea.check_move(move, e_index + 3)
+        if pqr_d is not None and not all(0. < v < float('inf') for v in
+                (move.max_cruise_v2, move.accel, move.delta_v2,
+                 move.min_move_t)):
+            raise move.move_error("Invalid PQR motion profile")
         self.commanded_pos[:] = move.end_pos
+        if pqr_pos is not None:
+            self.pqr_position = tuple(pqr_pos)
+        elif physical_motion:
+            self.invalidate_pqr_position()
         want_flush = self.lookahead.add_move(move)
         if want_flush:
             self._process_lookahead(lazy=True)
@@ -432,6 +508,7 @@ class ToolHead:
         self.extra_axes_status = {n: e_index + 3
                                   for e_index, n in enumerate(enames) if n}
     def set_extruder(self, extruder, extrude_pos):
+        self.invalidate_pqr_position()
         # XXX - should use add_extra_axis
         self.extra_axes[0] = extruder
         self.commanded_pos[3] = extrude_pos
@@ -439,9 +516,14 @@ class ToolHead:
     def get_extruder(self):
         return self.extra_axes[0]
     def add_extra_axis(self, ea, axis_pos):
+        if (self.pqr_motion_planning
+            and ea.get_axis_gcode_id() in ('P', 'Q', 'R')):
+            raise self.printer.command_error(
+                "PQR axes are reserved for planning")
         self._flush_lookahead()
         self.extra_axes.append(ea)
         self.commanded_pos.append(axis_pos)
+        self.invalidate_pqr_position()
         self._build_extra_axes_status()
         self.printer.send_event("toolhead:update_extra_axes")
     def remove_extra_axis(self, ea):
@@ -451,6 +533,7 @@ class ToolHead:
         ea_index = self.extra_axes.index(ea) + 3
         self.commanded_pos.pop(ea_index)
         self.extra_axes.pop(ea_index - 3)
+        self.invalidate_pqr_position()
         self._build_extra_axes_status()
         self.printer.send_event("toolhead:update_extra_axes")
     def get_extra_axes(self):
@@ -475,6 +558,7 @@ class ToolHead:
         self.lookahead.reset()
         return start_time, end_time
     def drip_move(self, newpos, speed, drip_completion):
+        self.invalidate_pqr_position()
         # Create and verify move is valid
         newpos = newpos[:3] + self.commanded_pos[3:]
         move = Move(self, self.commanded_pos, newpos, speed)
@@ -517,6 +601,7 @@ class ToolHead:
                      'extra_axes': self.extra_axes_status})
         return res
     def _handle_shutdown(self):
+        self.invalidate_pqr_position()
         self.can_pause = False
         self.lookahead.reset()
     def get_kinematics(self):

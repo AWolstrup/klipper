@@ -111,6 +111,7 @@ class PrinterStepperEnable:
             did_change = True
         # Dwell to ensure sufficient delay prior to a future auto enable
         if did_change and not enable:
+            toolhead.invalidate_pqr_position()
             toolhead.dwell(DISABLE_STALL_TIME)
         return did_change
     def motor_off(self):

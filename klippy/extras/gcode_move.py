@@ -9,6 +9,8 @@ class GCodeMove:
     def __init__(self, config):
         self.printer = printer = config.get_printer()
         self.is_printer_ready = False
+        self.pqr_motion_planning = config.getsection('printer').getboolean(
+            'pqr_motion_planning', False)
         # Register g-code commands
         gcode = printer.lookup_object('gcode')
         handlers = [
@@ -131,8 +133,24 @@ class GCodeMove:
         self.base_position[4:] = [0.] * (len(extra_axes) - 4)
         self.reset_last_position()
     # G-Code movement commands
+    def _parse_pqr(self, gcmd):
+        if not self.pqr_motion_planning:
+            return None
+        params = gcmd.get_command_parameters()
+        if any(k.startswith(('P', 'Q', 'R')) and k not in ('P', 'Q', 'R')
+               for k in params):
+            raise gcmd.error("Malformed PQR coordinates")
+        if not any(a in params for a in 'PQR'):
+            return None
+        if not all(a in params for a in 'PQR'):
+            raise gcmd.error("Specify all of P, Q and R")
+        pos = tuple(gcmd.get_float(a) for a in 'PQR')
+        if not all(abs(v) < float('inf') for v in pos):
+            raise gcmd.error("PQR coordinates must be finite")
+        return pos
     def cmd_G1(self, gcmd):
         # Move
+        pqr_pos = self._parse_pqr(gcmd)
         params = gcmd.get_command_parameters()
         try:
             for axis, pos in self.axis_map.items():
@@ -158,7 +176,11 @@ class GCodeMove:
         except ValueError as e:
             raise gcmd.error("Unable to parse move '%s'"
                              % (gcmd.get_commandline(),))
-        self.move_with_transform(self.last_position, self.speed)
+        if pqr_pos is None:
+            self.move_with_transform(self.last_position, self.speed)
+        else:
+            self.printer.lookup_object('toolhead').move(
+                self.last_position, self.speed, pqr_pos)
     # G-Code coordinate manipulation
     def cmd_G20(self, gcmd):
         # Set units to inches
@@ -180,13 +202,16 @@ class GCodeMove:
         self.absolute_coord = False
     def cmd_G92(self, gcmd):
         # Set position
+        pqr_pos = self._parse_pqr(gcmd)
         offsets = [ gcmd.get_float(a, None) for a in 'XYZE' ]
         for i, offset in enumerate(offsets):
             if offset is not None:
                 if i == 3:
                     offset *= self.extrude_factor
                 self.base_position[i] = self.last_position[i] - offset
-        if offsets == [None, None, None, None]:
+        if pqr_pos is not None:
+            self.printer.lookup_object('toolhead').pqr_position = pqr_pos
+        elif offsets == [None, None, None, None]:
             self.base_position[:4] = self.last_position[:4]
     def cmd_M114(self, gcmd):
         # Get Current Position
