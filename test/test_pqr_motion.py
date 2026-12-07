@@ -46,6 +46,7 @@ class PQRTest(unittest.TestCase):
         th.kin.limits = [(0., 200.)] * 3
         th.kin.max_z_velocity, th.kin.max_z_accel = 5., 100.
         self.extruder = ex = PrinterExtruder.__new__(PrinterExtruder)
+        ex.name = 'extruder'
         ex.printer, ex.heater = self.printer, SimpleNamespace(can_extrude=True)
         ex.max_e_dist, ex.max_e_velocity, ex.max_e_accel = 50., 20., 500.
         ex.max_extrude_ratio, ex.nozzle_diameter = .2, .4
@@ -54,6 +55,8 @@ class PQRTest(unittest.TestCase):
         th.extra_axes = [ex]
         for axis in 'AC':
             ea = ManualStepper.__new__(ManualStepper)
+            ea.printer, ea.name = self.printer, 'manual_stepper ' + axis
+            ea.commanded_pos = 0.
             ea.axis_gcode_id = axis
             ea.pos_min, ea.pos_max = -180., 180.
             ea.gaxis_limit_velocity, ea.gaxis_limit_accel = 30., 300.
@@ -88,6 +91,16 @@ class PQRTest(unittest.TestCase):
         self.run_gcode('G91\nG1 X1 Y2\nG90\nG92 X0')
         self.assertEqual(self.th.commanded_pos[:2], [31., 42.])
         self.assertEqual(self.gm.base_position[0], 31.)
+        self.th.lookahead.flush()
+        # P remains available as an ordinary motor axis when disabled.
+        ea = self.th.extra_axes[-1]
+        ea.command_with_gcode_axis(self.gc.create_gcode_command(
+            'MANUAL_STEPPER', '', {'GCODE_AXIS': ''}))
+        ea.command_with_gcode_axis(self.gc.create_gcode_command(
+            'MANUAL_STEPPER', '', {'GCODE_AXIS': 'P'}))
+        self.run_gcode('G1 P10')
+        self.assertEqual(self.th.commanded_pos[-1], 10.)
+        self.assertIsNone(self.th.lookahead.get_last().planning_r)
 
     def test_pqr_distance_timing_and_absolute_coordinates(self):
         self.run_gcode('G92 P0 Q0 R0\nG91\nG1 X6 P3 Q4 R0 F600')
@@ -182,9 +195,50 @@ class PQRTest(unittest.TestCase):
         with self.assertRaises(gcode.CommandError):
             self.run_gcode('G1 E100')
 
+    def test_tiny_junction_ratios(self):
+        self.run_gcode('G92 P0 Q0 R0')
+        self.th.move([0., 0., 0., 0., 1., 0.], 10., (1., 0., 0.))
+        # Small, finite XYZ/E/C changes must not overflow squared limits.
+        for index, axis in enumerate((0, 3, 5), 2):
+            pos = self.th.get_position()
+            pos[axis] = 1.e-160
+            pos[4] += 1.
+            self.th.move(pos, 10., (float(index), 0., 0.))
+            self.assertEqual(self.th.lookahead.get_last().max_start_v2, 100.)
+            self.assertEqual(self.th.pqr_position, (float(index), 0., 0.))
+        for move in self.th.lookahead.flush():
+            self.assertTrue(all(math.isfinite(t) and t >= 0. for t in
+                                (move.accel_t, move.cruise_t, move.decel_t)))
+        # A zero physical corner limit still detects tiny ratio changes.
+        self.th.square_corner_velocity = 0.
+        prev = self.move([0., 0., 0., 0., 1., 0.], [1., 0., 0.])
+        move = self.move([1.e-200, 0., 0., 0., 1., 0.], [1., 0., 0.])
+        move.calc_junction(prev)
+        self.assertEqual(move.max_start_v2, 0.)
+
+    def test_feed_extrusion_scaling_and_offsets(self):
+        self.run_gcode('M220 S50\nM221 S50\n'
+                       'G92 X100 E10 P100 Q100 R100\n'
+                       'G1 X110 A10 C5 E11 P110 Q100 R100 F1200')
+        move = self.th.lookahead.get_last()
+        self.assertEqual(move.move_d, 10.)
+        self.assertEqual(move.axes_d, [10., 0., 0., .5, 10., 5.])
+        self.assertEqual(move.axes_r[3], .05)
+        self.assertEqual(move.min_move_t, 1.)
+        self.th.lookahead.flush()
+        for i, ea in enumerate(self.th.extra_axes, 3):
+            ea.process_move(1., move, i)
+            args = ea.trapq_append.call_args[0]
+            distance = ((args[11] + args[12]) * args[2] * .5
+                        + args[12] * args[3]
+                        + args[12] * args[4] * .5)
+            self.assertAlmostEqual(distance, move.axes_d[i])
+
     def test_invalid_input_and_initialisation(self):
         for line in ('G1 X1 P1 Q0 R0', 'G92 P0 Q0', 'G92 Pbad Q0 R0',
                      'G92 PQR0', 'G92 PQ0 R0',
+                     'G92 P0foo Q0 R0', 'G92 P0mm Q0 R0',
+                     'G92 P0 Q0garbage R0', 'G1 X1 P1 Q0 R0junk',
                      'G92 Pnan Qnan Rnan', 'G92 Pinf Q0 R0',
                      'G92 P1.2.3 Q0 R0', 'G92 P' + '9'*400 + ' Q0 R0'):
             with self.subTest(line=line), self.assertRaises(gcode.CommandError):

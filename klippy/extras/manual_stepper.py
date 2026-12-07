@@ -196,7 +196,8 @@ class ManualStepper:
     def calc_junction(self, prev_move, move, ea_index):
         diff_r = move.axes_r[ea_index] - prev_move.axes_r[ea_index]
         if diff_r:
-            return (self.instant_corner_v / abs(diff_r))**2
+            junction_v = self.instant_corner_v / abs(diff_r)
+            return junction_v * junction_v
         return move.max_cruise_v2
     def get_axis_gcode_id(self):
         return self.axis_gcode_id

@@ -68,11 +68,10 @@ class Move:
                 self.limit_speed(toolhead.max_velocity / xyz_r,
                                  toolhead.max_accel / xyz_r)
     def limit_speed(self, speed, accel):
-        if self.planning_r is not None:
-            speed = min(speed, math.sqrt(self.max_cruise_v2))
-            if not speed > 0. or not accel > 0.:
-                raise self.move_error("Invalid PQR motion limits")
-        speed2 = speed**2
+        if self.planning_r is not None and not (speed > 0. and accel > 0.):
+            raise self.move_error("Invalid PQR motion limits")
+        # Let nonbinding limits overflow to infinity instead of raising.
+        speed2 = speed * speed
         if speed2 < self.max_cruise_v2:
             self.max_cruise_v2 = speed2
             self.min_move_t = self.move_d / speed
@@ -102,13 +101,14 @@ class Move:
         prev_axes_r = prev_move.planning_r or prev_move.axes_r
         if self.planning_r is not None:
             # Even a straight nozzle path can change physical motor velocity.
-            diff_r = math.sqrt(sum((r - pr)*(r - pr) for r, pr in
-                                  zip(self.axes_r[:3], prev_move.axes_r[:3])))
+            diff_r = [r - pr for r, pr in
+                      zip(self.axes_r[:3], prev_move.axes_r[:3])]
+            diff_r = math.hypot(math.hypot(*diff_r[:2]), diff_r[2])
             if diff_r:
                 corner_v = min(self.square_corner_velocity,
                                prev_move.square_corner_velocity)
-                max_start_v2 = min(max_start_v2,
-                                   (corner_v / diff_r)**2)
+                junction_v = corner_v / diff_r
+                max_start_v2 = min(max_start_v2, junction_v * junction_v)
         junction_cos_theta = -(axes_r[0] * prev_axes_r[0]
                                + axes_r[1] * prev_axes_r[1]
                                + axes_r[2] * prev_axes_r[2])
@@ -441,7 +441,8 @@ class ToolHead:
             last_move.limit_next_junction_speed(speed)
     def move(self, newpos, speed, pqr_pos=None):
         pqr_d = None
-        physical_motion = any(np != cp for i, (np, cp) in
+        physical_motion = self.pqr_motion_planning and any(
+                              np != cp for i, (np, cp) in
                               enumerate(zip(newpos, self.commanded_pos))
                               if i != 3)
         if pqr_pos is not None:
@@ -474,11 +475,11 @@ class ToolHead:
                  move.min_move_t)):
             raise move.move_error("Invalid PQR motion profile")
         self.commanded_pos[:] = move.end_pos
+        want_flush = self.lookahead.add_move(move)
         if pqr_pos is not None:
             self.pqr_position = tuple(pqr_pos)
         elif physical_motion:
             self.invalidate_pqr_position()
-        want_flush = self.lookahead.add_move(move)
         if want_flush:
             self._process_lookahead(lazy=True)
         if self.print_time > self.need_check_pause:

@@ -137,10 +137,11 @@ class GCodeMove:
         if not self.pqr_motion_planning:
             return None
         params = gcmd.get_command_parameters()
-        if any(k.startswith(('P', 'Q', 'R')) and k not in ('P', 'Q', 'R')
+        has_pqr = any(a in params for a in 'PQR')
+        if any(len(k) != 1 and (has_pqr or k.startswith(('P', 'Q', 'R')))
                for k in params):
             raise gcmd.error("Malformed PQR coordinates")
-        if not any(a in params for a in 'PQR'):
+        if not has_pqr:
             return None
         if not all(a in params for a in 'PQR'):
             raise gcmd.error("Specify all of P, Q and R")

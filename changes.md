@@ -13,6 +13,13 @@ XYZ, extrusion and extra-axis displacements divided by that distance. Existing
 lookahead, junction deviation, trapezoid queues and step generation are reused.
 No MCU firmware or C source was changed.
 
+Reviewed against upstream `f7e0207c` and `prompt.md`. Corrected acceptance of
+malformed coordinate suffixes such as `P0foo`, overflow of squared XYZ/E/A/C
+junction limits for tiny displacement ratios, and position updates before
+junction acceptance. Physical ratio-change norms now avoid underflow, including
+when square corner velocity is zero. Removed a redundant speed clamp and skipped
+physical-correspondence checks when PQR planning is disabled.
+
 ## Modified files and functions
 
 ### `klippy/extras/gcode_move.py`
@@ -20,7 +27,8 @@ No MCU firmware or C source was changed.
 - `GCodeMove.__init__`: reads the optional printer setting for parsing and
   reserved-axis validation.
 - `GCodeMove._parse_pqr` (new): requires a complete, finite PQR triplet; rejects
-  malformed tokens, including alphabetic values grouped by the existing parser.
+  malformed tokens, including alphabetic values and numeric suffixes split into
+  multi-letter parameter names by the existing parser.
 - `GCodeMove.cmd_G1`: parses PQR separately and passes the absolute virtual
   endpoint to the toolhead. Ordinary moves still use the existing transform path.
 - `GCodeMove.cmd_G92`: initialises/resets PQR. A PQR-only reset leaves physical
@@ -32,14 +40,17 @@ No MCU firmware or C source was changed.
   planning vector, keeps rotary-only nozzle translation kinematic, and limits
   physical XYZ velocity/acceleration using their displacement ratio magnitude.
   Rejects unusable distances and non-finite physical ratios.
-- `Move.limit_speed`: guards PQR limits against zero/invalid speeds and avoids
-  squaring unnecessarily large limits from nearly stationary extra axes.
+- `Move.limit_speed`: guards PQR limits against zero/invalid speeds. Squares
+  limits by multiplication, so excessively large, nonbinding limits become
+  infinity and leave the existing finite cruise limit intact. This removes the
+  need to clamp and square-root that limit on each call.
 - `Move.calc_junction`: uses PQR directions between PQR moves and forces a stop
   at standard/PQR transitions. Also bounds the magnitude of the physical XYZ
   velocity change by square corner velocity, including changes in physical
   displacement magnitude or direction on straight nozzle paths. Retains the
   lower square corner velocity across a runtime setting change. Existing
-  extruder/manual-stepper junction constraints still apply.
+  extruder/manual-stepper junction constraints still apply. Uses a stable
+  physical ratio-change norm and overflow-safe squaring of the resulting limit.
 - `ToolHead.__init__`: reads the disabled-by-default option, initialises virtual
   state, rejects unsupported kinematics/dual carriage, and registers homing and
   motor-off invalidation callbacks.
@@ -47,9 +58,10 @@ No MCU firmware or C source was changed.
 - `ToolHead.move`: checks initialisation, rejects active G-code movement
   transforms, validates finite endpoints/feedrate and physical/PQR displacement
   correspondence, runs the existing physical/extruder/extra-axis checks, and
-  commits virtual position only after acceptance. Standard physical movements
-  invalidate PQR; pure extrusion/retraction preserves it. Rejected moves do not
-  advance virtual position.
+  commits virtual position only after lookahead junction acceptance.
+  Correspondence checks are skipped when the option is disabled. Standard
+  physical movements invalidate PQR; pure extrusion/retraction preserves it.
+  Rejected moves do not advance virtual position.
 - `ToolHead.set_position`, `ToolHead.drip_move`, `ToolHead.set_extruder`,
   `ToolHead.add_extra_axis`, `ToolHead.remove_extra_axis`,
   `ToolHead._handle_shutdown`: invalidate correspondence on machine-position,
@@ -64,6 +76,9 @@ No MCU firmware or C source was changed.
 - `PrinterExtruder.process_move`: permits pressure advance during positive
   extrusion accompanying PQR translation, including rotary-only movement.
   Uses the existing synchronous motion queue.
+- `PrinterExtruder.calc_junction`: squares the existing instantaneous velocity
+  limit by multiplication, allowing a nonbinding limit to overflow to infinity
+  instead of raising an exception for a tiny extrusion ratio change.
 
 ### Necessary changes outside the three expected source files
 
@@ -72,8 +87,10 @@ No MCU firmware or C source was changed.
   does not leave a partially registered manual stepper. `do_set_position` and
   `_submit_move` invalidate PQR for standalone manual position changes/movement.
   These operations bypass `ToolHead.move`; its checks cannot catch them.
+  `calc_junction` uses the same overflow-safe multiplication as the extruder.
   Existing A/C velocity, acceleration, range and instantaneous corner velocity
-  handling is reused unchanged.
+  formulas are retained. This small numeric correction is needed to keep
+  finite PQR moves with almost stationary rotary axes from failing in lookahead.
 - `klippy/extras/force_move.py`: `ForceMove.manual_move` invalidates PQR before
   direct stepper movement, including `FORCE_MOVE` and `STEPPER_BUZZ`, which also
   bypass the normal toolhead move path.
@@ -84,13 +101,15 @@ No MCU firmware or C source was changed.
   extruder-only disable.
 - `test/test_pqr_motion.py` (new): `PQRTest.setUp`, `run_gcode` and `move` provide
   small host fixtures around the actual parser, planner, Cartesian checks,
-  extruder and manual-stepper methods. Ten regression methods cover:
+  extruder and manual-stepper methods. Twelve regression methods cover:
   `test_standard_motion_and_disabled_parsing`,
   `test_pqr_distance_timing_and_absolute_coordinates`,
   `test_junctions_and_mode_transitions`,
   `test_physical_limits_and_discontinuous_ratios`,
   `test_rotary_translation_extrusion_and_synchronisation`,
   `test_extrusion_only_and_retractions`,
+  `test_tiny_junction_ratios`,
+  `test_feed_extrusion_scaling_and_offsets`,
   `test_invalid_input_and_initialisation`,
   `test_untracked_moves_transforms_and_axis_reservation`,
   `test_position_homing_forced_moves_and_motor_disable`, and
@@ -147,21 +166,22 @@ does not move or home any motors.
 
 ## Testing performed
 
-Tests ran on Python 3.12 in `/tmp/klipper-pqr-venv` with host dependencies
-installed there. Built the existing atmega2560 target to obtain a real MCU
-dictionary at `/tmp/klipper-pqr-dict/atmega2560.dict`. Build tools were extracted
-under `/tmp`; no firmware source changes were needed. The host simulator target
-also built successfully during setup.
+Review validation ran on Python 3.12 in `/tmp/klipper-pqr-venv`, using the
+existing MCU dictionary at `/tmp/klipper-pqr-dict/atmega2560.dict` and the actual
+C helper library. Commands below use that environment's Python interpreter.
 
 ```sh
 python -m unittest discover -s test -p test_pqr_motion.py -v
 ```
 
-Result: all 10 tests passed. Checks include exact planning distances and timing,
+Result: all 12 tests passed. Checks include exact planning distances and timing,
 straight/90-degree/reversing junctions, standard/PQR stops, XYZ/Z/A limits,
 physical ratio discontinuities, extrusion safety/pressure advance,
 initialisation and invalid input, failed-move state preservation, and invalidation
-through normal, manual, forced, homing and motor-disable paths.
+through normal, manual, forced, homing and motor-disable paths. Added review
+regressions cover malformed suffixes, tiny XYZ/E/C ratios and zero square corner
+velocity, physical P-axis registration with the feature disabled, M220/M221 and
+G92 offsets, and integrated XYZAC/extruder trapezoid displacements.
 
 The C regression sends physical XYZ ratios `(2, 0.5, 0)` through the unchanged
 trapq, Cartesian iterative solver and step compressor. It verifies final
@@ -180,9 +200,7 @@ python scripts/test_klippy.py -d /tmp/klipper-pqr-dict \
 Result: all 11 test files passed, including the new synchronous XYZAC/extrusion
 case and existing feature-disabled motion, transforms and other kinematics.
 `python klippy/klippy.py --import-test`, the repository whitespace checker and
-`git diff --check` also passed. Early numeric-test failures were corrected to
-use a floating-point tolerance and include the physical acceleration ratio in
-the expected move duration.
+`git diff --check` also passed.
 
 ## Limitations and assumptions
 

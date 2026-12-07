@@ -237,7 +237,8 @@ class PrinterExtruder:
     def calc_junction(self, prev_move, move, ea_index):
         diff_r = move.axes_r[ea_index] - prev_move.axes_r[ea_index]
         if diff_r:
-            return (self.instant_corner_v / abs(diff_r))**2
+            junction_v = self.instant_corner_v / abs(diff_r)
+            return junction_v * junction_v
         return move.max_cruise_v2
     def process_move(self, print_time, move, ea_index):
         axis_r = move.axes_r[ea_index]
